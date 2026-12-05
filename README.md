@@ -1,11 +1,14 @@
 # docker-php
 
-PHP images for development, made for zdev: small,
-with what most projects need, and nothing to build yourself.
+PHP images for development with [zdev](https://github.com/0ploy/zdev),
+the Docker-based local development environment: small, with what most
+projects need, and nothing to build yourself.
 
 ```
 ghcr.io/0ploy/php:8.5
 ```
+
+All tags: [ghcr.io/0ploy/php](https://github.com/orgs/0ploy/packages/container/package/php)
 
 | Tag | Points to |
 |---|---|
@@ -26,7 +29,7 @@ Versions: 8.3, 8.4, 8.5. Architectures: amd64, arm64.
 - composer, bash, git, curl
 - [zpinit](https://github.com/0ploy/zpinit) as the entrypoint
 
-## Use
+## Use with zdev
 
 Without a command the container runs zpinit, which supervises the services in
 `/etc/zpinit/services/`. Mount your project's service files there and you
