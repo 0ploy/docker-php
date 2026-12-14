@@ -47,6 +47,9 @@ MAIN_PACKAGE = lambda v: "php" + v.replace(".", "")
 LABEL = "PHP"
 # The Alpine repositories (x86_64) a new release line's package comes from.
 ALPINE_REPOS = ["community"]
+# New PHP release lines reach edge's testing repository first: unsupported,
+# so not something to build on, but the first sign one is coming.
+EDGE_TESTING = True
 # What adding a release line takes, for its issue.
 ADD_STEPS = """To add it, the pinned Alpine series must package it (move `ALPINE_IMAGE` in pins.env if only a newer one does), then:
 
@@ -220,21 +223,23 @@ def apk_records(text):
 
 
 def alpine_branches():
-    """[(label, path)] of the Alpine branches a release line can come from:
-    the pinned series, the newest stable one and edge."""
+    """[(label, path, repos)] of the Alpine branches a release line can come
+    from: the pinned series, the newest stable one and edge (and edge's
+    testing repository, with EDGE_TESTING)."""
     series = ".".join(split_image(read_pins()["ALPINE_IMAGE"])[1].split(".")[:2])
     y = get("https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/x86_64/latest-releases.yaml").decode()
     stable = re.search(r"version: (\d+\.\d+)", y).group(1)
-    out = [(f"{series} (pinned)", f"v{series}")]
+    out = [(f"{series} (pinned)", f"v{series}", ALPINE_REPOS)]
     if stable != series:
-        out.append((stable, f"v{stable}"))
-    return out + [("edge", "edge")]
+        out.append((stable, f"v{stable}", ALPINE_REPOS))
+    out.append(("edge", "edge", ALPINE_REPOS))
+    return out + ([("edge testing (unsupported)", "edge", ["testing"])] if EDGE_TESTING else [])
 
 
-def alpine_index(path):
-    """{package: version} of an Alpine branch's ALPINE_REPOS."""
+def alpine_index(path, repos):
+    """{package: version} of repositories of an Alpine branch."""
     pkgs = {}
-    for repo in ALPINE_REPOS:
+    for repo in repos:
         data = get(f"https://dl-cdn.alpinelinux.org/alpine/{path}/{repo}/x86_64/APKINDEX.tar.gz")
         with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as t:
             text = t.extractfile("APKINDEX").read().decode()
@@ -370,7 +375,7 @@ def releases():
     lines = new_lines()
     if not lines:
         return []
-    branches = [(label, alpine_index(path)) for label, path in alpine_branches()]
+    branches = [(label, alpine_index(path, repos)) for label, path, repos in alpine_branches()]
     out = []
     for line, newest in lines:
         packages = [(label, alpine_package(line, index)) for label, index in branches]
