@@ -11,6 +11,9 @@
   plan                        JSON list of the versions to release: those
                               whose inputs differ from their latest tag's
   versions                    JSON list of all versions
+  releases                    JSON list of the issues to open for upstream
+                              release lines newer than VERSIONS that Alpine
+                              packages
   name                        the image's name in the registry
 
 pins.env holds the images and files every version is built from, locks/
@@ -21,11 +24,13 @@ reaches the images only through a pull request that changes the lock.
 """
 import datetime
 import hashlib
+import io
 import json
 import os
 import re
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import urllib.error
@@ -39,11 +44,29 @@ VERSIONS = ["8.3", "8.4", "8.5"]
 NAME = "php"
 # The package whose version names the image (php85-8.5.13-r0 → 8.5.13).
 MAIN_PACKAGE = lambda v: "php" + v.replace(".", "")
+LABEL = "PHP"
+# The Alpine repositories (x86_64) a new release line's package comes from.
+ALPINE_REPOS = ["community"]
+# New PHP release lines reach edge's testing repository first: unsupported,
+# so not something to build on, but the first sign one is coming.
+EDGE_TESTING = True
+# What adding a release line takes, for its issue.
+ADD_STEPS = """To add it, the pinned Alpine series must package it (move `ALPINE_IMAGE` in pins.env if only a newer one does), then:
 
-# Days a release must be public before it is proposed. Alpine's packages are
-# built and signed by Alpine from its reviewed aports; one day lets a broken
-# build be pulled and gives the other architecture's builder time.
-COOLDOWN_DAYS = {"alpine": 3, "composer": 3, "packages": 1, "zpinit": 0}
+- [ ] add `"{v}"` to `VERSIONS` in scripts/images.py
+- [ ] check the Dockerfile's per-version cases (OPcache, extensions Alpine doesn't package for {v})
+- [ ] run `python3 scripts/images.py check` (needs Docker) to write `locks/{v}.txt`
+- [ ] add {v} to the README's versions"""
+
+# Days a release must be public before it is proposed. Not for Alpine's
+# packages: Alpine keeps only the newest build of each, so once a newer one
+# is out the lock's can't be installed, and waiting would only keep the
+# builds broken. A package build is proposed once Alpine has it for every
+# architecture the images are built for, so the lock fits both builders.
+COOLDOWN_DAYS = {"alpine": 3, "composer": 3, "zpinit": 0}
+# Those architectures, and the repositories the images install from.
+ARCHES = ["x86_64", "aarch64"]
+LOCK_REPOS = ["main", "community"]
 
 PIN_SHAPES = {
     "ALPINE_IMAGE": r"alpine:\d+\.\d+\.\d+@sha256:[0-9a-f]{64}",
@@ -178,6 +201,67 @@ def composer_sha256(version):
             return hashlib.sha256(f.read()).hexdigest()
 
 
+def new_lines():
+    """[(line, newest release)] of PHP's supported release lines newer than
+    the newest in VERSIONS, from php.net."""
+    active = json.loads(get("https://www.php.net/releases/active.php"))
+    newest = max(vtuple(v) for v in VERSIONS)
+    found = [(line, r["version"]) for major in active.values() for line, r in major.items()
+             if vtuple(line) > newest]
+    return sorted(found, key=lambda f: vtuple(f[0]))
+
+
+def alpine_package(line, index):
+    """The package-version in an Alpine index that installs the line, or None."""
+    p = MAIN_PACKAGE(line)
+    return f"{p}-{index[p]}" if p in index else None
+
+
+def apk_records(text):
+    """The records of an APKINDEX or /lib/apk/db/installed: [{field: value}]."""
+    records = []
+    for block in text.split("\n\n"):
+        f = dict(l.split(":", 1) for l in block.splitlines() if len(l) > 2 and l[1] == ":")
+        if "P" in f:
+            records.append(f)
+    return records
+
+
+def alpine_branches():
+    """[(label, path, repos)] of the Alpine branches a release line can come
+    from: the pinned series, the newest stable one and edge (and edge's
+    testing repository, with EDGE_TESTING)."""
+    series = ".".join(split_image(read_pins()["ALPINE_IMAGE"])[1].split(".")[:2])
+    y = get("https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/x86_64/latest-releases.yaml").decode()
+    stable = re.search(r"version: (\d+\.\d+)", y).group(1)
+    out = [(f"{series} (pinned)", f"v{series}", ALPINE_REPOS)]
+    if stable != series:
+        out.append((stable, f"v{stable}", ALPINE_REPOS))
+    out.append(("edge", "edge", ALPINE_REPOS))
+    return out + ([("edge testing (unsupported)", "edge", ["testing"])] if EDGE_TESTING else [])
+
+
+_INDEXES = {}
+
+
+def alpine_index(path, repos, arch="x86_64"):
+    """{package: version} of repositories of an Alpine branch."""
+    key = (path, tuple(repos), arch)
+    if key not in _INDEXES:
+        _INDEXES[key] = _alpine_index(path, repos, arch)
+    return _INDEXES[key]
+
+
+def _alpine_index(path, repos, arch):
+    pkgs = {}
+    for repo in repos:
+        data = get(f"https://dl-cdn.alpinelinux.org/alpine/{path}/{repo}/{arch}/APKINDEX.tar.gz")
+        with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as t:
+            text = t.extractfile("APKINDEX").read().decode()
+        pkgs.update((f["P"], f["V"]) for f in apk_records(text))
+    return pkgs
+
+
 # locks
 
 def lock_path(version):
@@ -200,17 +284,28 @@ def resolve(version):
     db = subprocess.run(["docker", "run", "--rm", "--entrypoint", "cat", tag, "/lib/apk/db/installed"],
                         capture_output=True, text=True, check=True).stdout
     subprocess.run(["docker", "rmi", "-f", tag], capture_output=True)
-    found = {}
-    for block in db.split("\n\n"):
-        f = dict(l.split(":", 1) for l in block.splitlines() if len(l) > 2 and l[1] == ":")
-        if "P" in f:
-            found[f"{f['P']}-{f['V']}"] = datetime.datetime.fromtimestamp(int(f["t"]), datetime.timezone.utc)
-    return found
+    return {f"{f['P']}-{f['V']}": datetime.datetime.fromtimestamp(int(f["t"]), datetime.timezone.utc)
+            for f in apk_records(db)}
 
 
 def package_name(entry):
     """libcurl-8.23.0-r0 → libcurl"""
     return re.sub(r"-\d[^-]*-r\d+$", "", entry)
+
+
+def not_on_every_arch(entries, series):
+    """The package-versions among entries that Alpine's index of the series
+    doesn't have for one of ARCHES, with that architecture. A lock fits both
+    builders only if this is empty for all of it: an entry the lock keeps can
+    be gone on the other architecture as well as a new one be missing there."""
+    missing = []
+    for arch in ARCHES:
+        index = alpine_index(f"v{series}", LOCK_REPOS, arch)
+        for e in entries:
+            name = package_name(e)
+            if index.get(name) != e[len(name) + 1:]:
+                missing.append(f"{e} ({arch})")
+    return sorted(missing)
 
 
 def image_version(version, lock=None):
@@ -280,9 +375,9 @@ def check(cooldown_override=None):
         lock = sorted(found)
         if lock == old:
             continue
-        fresh = [e for e in set(lock) - set(old) if age_days(found[e]) < cooldown("packages")]
-        if fresh:
-            log(f"{v}: {', '.join(sorted(fresh))} inside the cooldown; nothing proposed")
+        lagging = not_on_every_arch(lock, ".".join(split_image(new["ALPINE_IMAGE"])[1].split(".")[:2]))
+        if lagging:
+            log(f"{v}: {', '.join(lagging)} not in Alpine for every architecture (one builder is behind); nothing proposed")
             write_pins(pins)
             return {}
         if not image_version(v, lock).startswith(v + "."):
@@ -301,6 +396,38 @@ def check(cooldown_override=None):
         title = "Update upstream: " + ", ".join(c.split(" ")[0] for c in changes)
     return {"title": title, "review": review,
             "body": "\n".join(f"- {c}" for c in changes) + ("\n\n" + "\n\n".join(details) if details else "")}
+
+
+def releases():
+    """An issue for each upstream release line newer than VERSIONS that an
+    Alpine branch packages: [{title, body, available}], available naming
+    those branches. Until one does, the line can't be added: no issue."""
+    lines = new_lines()
+    if not lines:
+        return []
+    branches = [(label, alpine_index(path, repos)) for label, path, repos in alpine_branches()]
+    out = []
+    for line, newest in lines:
+        packages = [(label, alpine_package(line, index)) for label, index in branches]
+        available = ", ".join(label for label, p in packages if p)
+        if not available:
+            log(f"{LABEL} {line}: released ({newest}), not in Alpine yet")
+            continue
+        rows = "\n".join(f"| Alpine {label} | {p or 'not yet'} |" for label, p in packages)
+        out.append({"title": f"{LABEL} {line} is in Alpine", "available": available, "body": f"""\
+{LABEL} {line} is released and Alpine packages it; the images have {", ".join(VERSIONS)}.
+
+| Branch | Package |
+|---|---|
+{rows}
+
+{ADD_STEPS.format(v=line)}
+
+The Upstream workflow (`scripts/images.py releases`) keeps this issue current while it is open, and comments when another Alpine branch packages {LABEL} {line}. Close it to leave {LABEL} {line} out: a closed issue stays closed.
+
+<!-- available: {available} -->"""})
+        log(f"{LABEL} {line}: in Alpine {available}")
+    return out
 
 
 def validate():
@@ -416,6 +543,8 @@ def main():
         print(NAME)
     elif cmd == "versions":
         print(json.dumps(VERSIONS))
+    elif cmd == "releases":
+        print(json.dumps(releases(), indent=2))
     else:
         raise SystemExit(__doc__)
 
