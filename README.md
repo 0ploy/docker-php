@@ -15,6 +15,7 @@ All tags: [ghcr.io/0ploy/php](https://github.com/orgs/0ploy/packages/container/p
 | `8.5` | the newest build of PHP 8.5 |
 | `8.5.13` | the newest build of PHP 8.5.13 |
 | `8.5.13-1` | one build; never changes |
+| `latest` | the newest build of the newest version |
 
 Versions: 8.3, 8.4, 8.5. Architectures: amd64, arm64.
 
